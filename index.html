@@ -3,83 +3,136 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Yearbook Creator</title>
+<title>Yearbook</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Fraunces:opsz,wght@9..144,500;9..144,600&display=swap">
 <link rel="stylesheet" href="css/app.css">
 </head>
-<body>
-<header id="topbar">
-  <div class="brand">Yearbook Creator</div>
-  <div class="stats" id="stats"></div>
-  <div class="actions">
-    <span id="saveState" class="save-state"></span>
-    <label class="zoom">Zoom
-      <select id="zoom">
-        <option value="0.5">50%</option>
-        <option value="0.75">75%</option>
-        <option value="1">100%</option>
-        <option value="1.25">125%</option>
-      </select>
-    </label>
-    <button id="modeBtn" class="ghost" title="Switch between editing and a clean preview">Preview</button>
-    <div class="menu">
-      <button id="fileBtn" class="ghost">File ▾</button>
-      <div class="menu-list" id="fileMenu" hidden>
-        <button data-act="open-zip">Open design or project (.zip)…</button>
-        <button data-act="open-folder">Open design folder…</button>
-        <hr>
-        <button data-act="export">Save project file (.zip)…</button>
-        <hr>
-        <button data-act="clear" class="danger">Remove all my photos &amp; text edits…</button>
-      </div>
-    </div>
-    <button id="printBtn" class="primary">Export PDF</button>
-  </div>
-</header>
+<body class="booting">
 
-<div id="layout">
-  <aside id="sidebar"><ol id="pageList"></ol></aside>
-  <main id="pages"></main>
-</div>
+<!-- Sign in -->
+<section id="signin" class="screen" hidden>
+  <form class="card signin-card" id="signinForm" autocomplete="on">
+    <div class="mark">Y</div>
+    <h1>Yearbook</h1>
+    <p class="muted">Sign in to work on the yearbook together.</p>
+    <label class="field"><span>Your name</span><input id="nameInput" name="name" autocomplete="nickname" required maxlength="40" placeholder="e.g. Priya"></label>
+    <label class="field"><span>Passcode</span><input id="passInput" name="password" type="password" autocomplete="current-password" required></label>
+    <p class="form-error" id="signinError" hidden></p>
+    <button class="btn btn-primary btn-block" type="submit">Continue</button>
+  </form>
+</section>
 
-<section id="empty" hidden>
-  <div class="empty-card">
-    <h1>Yearbook Creator</h1>
-    <p>Open your design export to start. It is the <b>.zip</b> (or folder) with <code>layout.json</code>, <code>pages/</code> and <code>photos/</code>.</p>
-    <p>You can also open a project file you saved earlier.</p>
-    <div class="empty-actions">
-      <button class="primary" data-act="open-zip">Open .zip…</button>
-      <button class="ghost" data-act="open-folder">Open folder…</button>
-    </div>
-    <p class="hint">Or drop the .zip anywhere on this window. Everything stays in this browser on this computer.</p>
+<!-- Setup / configuration problem -->
+<section id="problem" class="screen" hidden>
+  <div class="card">
+    <div class="mark">Y</div>
+    <h1>Almost ready</h1>
+    <p class="muted" id="problemText"></p>
+    <p class="muted small">Once the storage is connected in Vercel, reload this page.</p>
   </div>
 </section>
 
-<div id="notice" hidden></div>
-<div id="photobar" hidden></div>
-<div id="toast" hidden></div>
+<!-- App -->
+<div id="app" hidden>
+  <header class="topbar">
+    <div class="tb-left">
+      <button class="icon-btn only-narrow" id="sidebarToggle" title="Pages" aria-label="Show pages">
+        <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <div class="mark sm">Y</div>
+      <div class="title-block">
+        <div class="app-title">Yearbook</div>
+        <div class="doc-title" id="docTitle"></div>
+      </div>
+    </div>
+    <div class="tb-center" id="checklist"></div>
+    <div class="tb-right">
+      <div class="people" id="people"></div>
+      <div class="save-state" id="saveState"><i></i><span>Saved</span></div>
+      <button class="btn btn-primary" id="exportBtn">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg><span>Export PDF</span>
+      </button>
+      <div class="menu-wrap">
+        <button class="icon-btn" id="menuBtn" aria-label="More" title="More">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
+        </button>
+        <div class="menu" id="menu" hidden>
+          <div class="menu-head" id="menuWho"></div>
+          <button data-act="layout"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 10h16M10 10v9"/></svg>Upload a new layout…</button>
+          <button data-act="backup"><svg viewBox="0 0 24 24"><path d="M12 4v11m0 0l-4-4m4 4l4-4M5 19h14"/></svg>Download a backup</button>
+          <button data-act="restore"><svg viewBox="0 0 24 24"><path d="M12 19V8m0 0l-4 4m4-4l4 4M5 5h14"/></svg>Restore from a backup…</button>
+          <div class="menu-sep"></div>
+          <button data-act="signout"><svg viewBox="0 0 24 24"><path d="M15 12H4m0 0l4-4m-4 4l4 4M14 5h5v14h-5"/></svg>Sign out</button>
+        </div>
+      </div>
+    </div>
+  </header>
 
-<dialog id="printDialog">
+  <div class="body">
+    <aside class="sidebar" id="sidebar">
+      <nav id="pageNav"></nav>
+    </aside>
+    <main class="canvas" id="canvas">
+      <div id="pages"></div>
+      <div class="empty-state" id="emptyState" hidden>
+        <div class="card">
+          <div class="mark">Y</div>
+          <h1>Add your layout</h1>
+          <p class="muted">Upload the layout export: the <b>.zip</b> with <code>layout.json</code>, <code>pages/</code> and <code>photos/</code>. Everyone signed in will see it right away.</p>
+          <div class="row">
+            <button class="btn btn-primary" data-act="layout">Upload layout (.zip)</button>
+            <button class="btn btn-soft" data-act="layout-folder">Choose a folder</button>
+          </div>
+          <p class="muted small">You can also drop the .zip anywhere on this window.</p>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="dock" id="dock" hidden>
+    <button class="icon-btn" id="prevBtn" title="Previous page" aria-label="Previous page"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+    <span class="dock-page" id="dockPage">1 / 1</span>
+    <button class="icon-btn" id="nextBtn" title="Next page" aria-label="Next page"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
+    <span class="dock-sep"></span>
+    <button class="icon-btn" id="zoomOut" title="Zoom out" aria-label="Zoom out"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+    <button class="dock-zoom" id="zoomLabel" title="Fit to width">75%</button>
+    <button class="icon-btn" id="zoomIn" title="Zoom in" aria-label="Zoom in"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+  </div>
+</div>
+
+<div class="photobar" id="photobar" hidden></div>
+<div class="toast" id="toast" hidden></div>
+
+<dialog id="exportDialog" class="sheet">
   <h2>Export PDF</h2>
-  <p>Your browser's print window will open. To get a print-ready PDF:</p>
-  <ol>
-    <li>Destination: <b>Save as PDF</b></li>
-    <li>Paper size: <b>A4</b> · Margins: <b>None</b></li>
-    <li>Turn on <b>Background graphics</b> (under "More settings")</li>
-  </ol>
-  <p class="hint" id="printWarn"></p>
-  <div class="dialog-actions">
-    <button class="ghost" value="cancel" id="printCancel">Cancel</button>
-    <button class="primary" id="printGo">Open print window</button>
+  <p class="muted">The print window will open. For a print-ready file choose:</p>
+  <ul class="steps">
+    <li><b>Save as PDF</b> as the destination</li>
+    <li>Paper <b>A4</b>, margins <b>None</b></li>
+    <li><b>Background graphics</b> on (under “More settings”)</li>
+  </ul>
+  <p class="note" id="exportWarn" hidden></p>
+  <div class="sheet-actions">
+    <button class="btn btn-soft" id="exportCancel">Cancel</button>
+    <button class="btn btn-primary" id="exportGo">Open print window</button>
   </div>
 </dialog>
 
-<dialog id="orphanDialog">
-  <h2>Changes that don't fit the new layout</h2>
-  <p>These photos and text edits were made on the previous layout but have no matching place in this one. Copy anything you still need, then discard them.</p>
+<dialog id="progressDialog" class="sheet">
+  <h2 id="progressTitle">Uploading…</h2>
+  <p class="muted" id="progressText"></p>
+  <div class="bar"><i id="progressBar"></i></div>
+</dialog>
+
+<dialog id="orphanDialog" class="sheet">
+  <h2>Left over from the old layout</h2>
+  <p class="muted">These photos and text edits have no matching place in the current layout. Copy anything you still need, then clear them.</p>
   <div id="orphanList"></div>
-  <div class="dialog-actions">
-    <button class="ghost" id="orphanKeep">Keep for now</button>
-    <button class="danger" id="orphanDiscard">Discard these</button>
+  <div class="sheet-actions">
+    <button class="btn btn-soft" id="orphanKeep">Keep for now</button>
+    <button class="btn btn-danger" id="orphanDiscard">Clear these</button>
   </div>
 </dialog>
 

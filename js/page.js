@@ -11,16 +11,19 @@ export const pageKey = (num) => 'p' + String(num).padStart(2, '0');
 
 const EDITOR_CSS = `
 :host { display:block; width:794px; height:1123px; overflow:hidden; background:#fff; position:relative; }
-:host(.editing) [data-yb-text] { cursor:text; }
-:host(.editing) [data-yb-text]:hover { outline:1px dashed rgba(158,27,50,.55); outline-offset:1px; }
-:host(.editing) [data-yb-text]:focus { outline:2px solid #9E1B32; outline-offset:1px; }
-:host(.editing) [data-yb-slot] { cursor:pointer; }
-:host(.editing) [data-yb-slot]:hover { outline:3px solid #C9A227; outline-offset:-3px; }
-:host(.editing) [data-yb-slot][data-yb-empty] { outline:2px solid #C9A227; outline-offset:-2px; }
-:host(.editing) [data-yb-slot].yb-drop { outline:4px solid #23784A !important; outline-offset:-4px; }
-:host(.editing) [data-yb-slot].yb-adjust { cursor:move; outline:3px solid #1F5FA8 !important; outline-offset:-3px; }
-:host(.editing) .yb-overflow { background:rgba(255,200,0,.35) !important; }
-@media print { [data-yb-text], [data-yb-slot] { outline:none !important; } .yb-overflow { background:none !important; } }
+:host(.editing) [data-yb-text] { cursor:text; border-radius:2px; transition: outline-color .15s, box-shadow .15s; outline:1.5px solid transparent; outline-offset:2px; }
+:host(.editing) [data-yb-text]:hover { outline-color: rgba(120,110,95,.35); }
+:host(.editing) [data-yb-text]:focus { outline-color: rgba(158,27,50,.75); }
+:host(.editing) [data-yb-slot] { cursor:pointer; transition: outline-color .15s, filter .15s; outline:3px solid transparent; outline-offset:-3px; }
+:host(.editing) [data-yb-slot]:hover { outline-color: rgba(255,255,255,.9); filter: brightness(.96); }
+:host(.editing) [data-yb-slot][data-yb-empty] { background-color:#F4EFE6 !important; }
+:host(.editing) [data-yb-slot][data-yb-empty]:hover { outline-color: rgba(201,162,39,.8); }
+:host(.editing) [data-yb-slot].yb-drop { outline-color:#3B8F5E !important; }
+:host(.editing) [data-yb-slot].yb-adjust { cursor:grab; outline-color:#3C6FC2 !important; }
+:host(.editing) [data-yb-slot].yb-busy { filter: grayscale(.4) opacity(.6); }
+:host(.editing) [data-yb-remote] { outline:2px solid var(--yb-remote) !important; outline-offset:2px; }
+:host(.editing) .yb-overflow { background:rgba(255,190,90,.30) !important; box-shadow: 0 0 0 2px rgba(230,140,40,.55); }
+@media print { [data-yb-text], [data-yb-slot], [data-yb-remote] { outline:none !important; filter:none !important; box-shadow:none !important; } .yb-overflow { background:none !important; box-shadow:none !important; } [data-yb-empty] { background-color:#EFE8D6 !important; } }
 `;
 
 const norm = (s) => s.replace(/\s+/g, ' ').trim();
@@ -124,17 +127,8 @@ export function renderPage(host, page, ctx) {
     const key = img.dataset.slot || `${pk}-img${i + 1}`;
     img.dataset.ybSlot = key;
     img.draggable = false;
-    const original = originalFit(img);
-    const rec = content.photos[key];
-    if (rec) {
-      usedPhotoKeys.push(key);
-      if (rec.id) {
-        const url = ctx.photoUrl(rec.id);
-        if (url) { img.src = url; fitPhoto(img, rec.aspect, original); }
-      }
-      if (rec.pos) img.style.objectPosition = `${rec.pos.x}% ${rec.pos.y}%`;
-    }
-    const info = { key, page, el: img, img, kind: 'photo', label: img.alt || key, replaced: !!rec?.id, changed: !!rec };
+    const info = { key, page, el: img, img, kind: 'photo', label: img.alt || key, replaced: false, changed: false };
+    info.orig = { src: img.src, height: img.style.height, grow: img.parentElement?.style.flexGrow || '', pos: img.style.objectPosition, fit: originalFit(img) };
     slots.push(info);
   });
 
@@ -155,35 +149,20 @@ export function renderPage(host, page, ctx) {
     const from = strays.shift();
     content.photos[b.key] = content.photos[from];
     delete content.photos[from];
-    ctx.onMigrate?.();
+    ctx.onMigrate?.(from, b.key, content.photos[b.key]);
   }
   boxes.forEach(({ el, label, key }) => {
     el.dataset.ybSlot = key;
-    const rec = content.photos[key];
-    const info = { key, page, el, img: null, kind: 'placeholder', label, replaced: false, changed: !!rec };
-    if (rec?.id && ctx.photoUrl(rec.id)) {
-      usedPhotoKeys.push(key);
-      const h = el.offsetHeight;
-      el.textContent = '';
-      el.style.border = 'none';
-      el.style.padding = '0';
-      el.style.overflow = 'hidden';
-      el.style.position = 'relative';
-      if (!el.style.height && h) el.style.minHeight = h + 'px';
-      const img = document.createElement('img');
-      img.src = ctx.photoUrl(rec.id);
-      img.draggable = false;
-      const pos = rec.pos || { x: 50, y: 25 };
-      img.style.cssText = `position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:${pos.x}% ${pos.y}%;display:block`;
-      el.appendChild(img);
-      info.img = img;
-      info.replaced = true;
-    } else {
-      if (rec) usedPhotoKeys.push(key);
-      el.dataset.ybEmpty = '';
-    }
+    const info = { key, page, el, img: null, kind: 'placeholder', label, replaced: false, changed: false };
+    info.orig = { html: el.innerHTML, style: el.getAttribute('style') || '' };
     slots.push(info);
   });
+
+  for (const info of slots) {
+    const rec = content.photos[info.key];
+    if (rec) { applySlot(info, rec, ctx); usedPhotoKeys.push(info.key); }
+    else if (info.kind === 'placeholder') info.el.dataset.ybEmpty = '';
+  }
 
   // --- editable text ---
   const skip = new Set(slots.filter((s) => s.kind === 'placeholder').map((s) => s.el));
@@ -203,10 +182,21 @@ export function renderPage(host, page, ctx) {
     el.addEventListener('input', () => {
       ctx.onText(page.num, key, el.innerHTML === original ? null : el.innerHTML);
     });
+    el.addEventListener('focus', () => ctx.onFocus?.(page.num, 'text:' + key));
+    el.addEventListener('blur', () => ctx.onFocus?.(page.num, null));
     el.addEventListener('paste', (e) => {
       e.preventDefault();
       const t = e.clipboardData.getData('text/plain');
-      document.execCommand('insertText', false, t);
+      if (!document.execCommand('insertText', false, t)) {
+        // Fallback for browsers without execCommand inside shadow DOM
+        const sel = (shadow.getSelection ? shadow.getSelection() : document.getSelection());
+        if (!sel || !sel.rangeCount) return;
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        range.insertNode(document.createTextNode(t));
+        range.collapse(false);
+        el.dispatchEvent(new Event('input'));
+      }
     });
     el.addEventListener('drop', (e) => e.preventDefault());
     return { key, el, original };
@@ -216,6 +206,61 @@ export function renderPage(host, page, ctx) {
 
   for (const s of slots) ctx.bindSlot(s);
   return { slots, texts, usedPhotoKeys, usedTextKeys, root };
+}
+
+/** Put a slot into the state described by rec (null = as in the design). */
+function applySlot(info, rec, ctx) {
+  const o = info.orig;
+  if (info.kind === 'photo') {
+    const img = info.img;
+    img.src = o.src;
+    img.style.height = o.height;
+    if (img.parentElement) img.parentElement.style.flexGrow = o.grow;
+    img.style.objectPosition = o.pos;
+    if (rec?.id) { img.src = ctx.photoUrl(rec.id); fitPhoto(img, rec.aspect, o.fit); }
+    if (rec?.pos) img.style.objectPosition = `${rec.pos.x}% ${rec.pos.y}%`;
+  } else {
+    const el = info.el;
+    if (rec?.id && info.replaced) {
+      // already showing a photo: just swap it
+      info.img.src = ctx.photoUrl(rec.id);
+      const pos = rec.pos || { x: 50, y: 25 };
+      info.img.style.objectPosition = `${pos.x}% ${pos.y}%`;
+    } else if (rec?.id) {
+      const h = el.offsetHeight;
+      el.textContent = '';
+      el.style.border = 'none';
+      el.style.padding = '0';
+      el.style.overflow = 'hidden';
+      el.style.position = 'relative';
+      if (!el.style.height && h) el.style.minHeight = h + 'px';
+      const img = document.createElement('img');
+      img.src = ctx.photoUrl(rec.id);
+      img.draggable = false;
+      const pos = rec.pos || { x: 50, y: 25 };
+      img.style.cssText = `position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:${pos.x}% ${pos.y}%;display:block`;
+      el.appendChild(img);
+      info.img = img;
+      delete el.dataset.ybEmpty;
+    } else {
+      el.setAttribute('style', o.style);
+      el.innerHTML = o.html;
+      info.img = null;
+      el.dataset.ybEmpty = '';
+    }
+  }
+  info.replaced = !!rec?.id;
+  info.changed = !!rec;
+}
+
+/** Update one photo slot in place (no re-render, so nobody loses their typing). */
+export function updateSlot(result, slotKey, rec, ctx) {
+  const info = result.slots.find((s) => s.key === slotKey);
+  if (!info) return false;
+  applySlot(info, rec || null, ctx);
+  if (rec && !result.usedPhotoKeys.includes(slotKey)) result.usedPhotoKeys.push(slotKey);
+  if (!rec) result.usedPhotoKeys = result.usedPhotoKeys.filter((k) => k !== slotKey);
+  return true;
 }
 
 /** Text that no longer fits: overflowing its own box, or pushed outside the page. */
@@ -242,6 +287,23 @@ export function findOverflow(result) {
 
 export function markOverflow(bad) {
   for (const t of bad) t.el.classList.add('yb-overflow');
+}
+
+/** Show where other people are working: key is "text:<key>" or "photo:<slotKey>". */
+export function markRemote(result, marks) {
+  result.root?.getRootNode?.().querySelectorAll?.('[data-yb-remote]').forEach((el) => {
+    el.removeAttribute('data-yb-remote');
+    el.removeAttribute('title');
+  });
+  for (const { key, color, name } of marks) {
+    let el = null;
+    if (key.startsWith('text:')) el = result.texts.find((t) => 'text:' + t.key === key)?.el;
+    else if (key.startsWith('photo:')) el = result.slots.find((s) => 'photo:' + s.key === key)?.el;
+    if (!el) continue;
+    el.setAttribute('data-yb-remote', '');
+    el.style.setProperty('--yb-remote', color);
+    el.title = name + ' is editing this';
+  }
 }
 
 export { parsePos };

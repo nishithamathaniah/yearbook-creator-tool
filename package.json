@@ -1,9 +1,16 @@
 {
   "name": "yearbook-creator-tool",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "Fill a designed yearbook layout with photos and text, then export a print-ready PDF.",
+  "type": "module",
+  "description": "Fill a designed yearbook layout with photos and text together, then export a print-ready PDF.",
   "scripts": {
     "start": "node serve.js"
+  },
+  "dependencies": {
+    "@vercel/blob": "^2.9.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
