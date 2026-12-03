@@ -1,0 +1,6 @@
+# Design exports and projects contain school photos: keep them out of git.
+*.zip
+design/
+photos/
+node_modules/
+.DS_Store

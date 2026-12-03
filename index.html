@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Yearbook Creator</title>
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<header id="topbar">
+  <div class="brand">Yearbook Creator</div>
+  <div class="stats" id="stats"></div>
+  <div class="actions">
+    <span id="saveState" class="save-state"></span>
+    <label class="zoom">Zoom
+      <select id="zoom">
+        <option value="0.5">50%</option>
+        <option value="0.75">75%</option>
+        <option value="1">100%</option>
+        <option value="1.25">125%</option>
+      </select>
+    </label>
+    <button id="modeBtn" class="ghost" title="Switch between editing and a clean preview">Preview</button>
+    <div class="menu">
+      <button id="fileBtn" class="ghost">File ▾</button>
+      <div class="menu-list" id="fileMenu" hidden>
+        <button data-act="open-zip">Open design or project (.zip)…</button>
+        <button data-act="open-folder">Open design folder…</button>
+        <hr>
+        <button data-act="export">Save project file (.zip)…</button>
+        <hr>
+        <button data-act="clear" class="danger">Remove all my photos &amp; text edits…</button>
+      </div>
+    </div>
+    <button id="printBtn" class="primary">Export PDF</button>
+  </div>
+</header>
+
+<div id="layout">
+  <aside id="sidebar"><ol id="pageList"></ol></aside>
+  <main id="pages"></main>
+</div>
+
+<section id="empty" hidden>
+  <div class="empty-card">
+    <h1>Yearbook Creator</h1>
+    <p>Open your design export to start. It is the <b>.zip</b> (or folder) with <code>layout.json</code>, <code>pages/</code> and <code>photos/</code>.</p>
+    <p>You can also open a project file you saved earlier.</p>
+    <div class="empty-actions">
+      <button class="primary" data-act="open-zip">Open .zip…</button>
+      <button class="ghost" data-act="open-folder">Open folder…</button>
+    </div>
+    <p class="hint">Or drop the .zip anywhere on this window. Everything stays in this browser on this computer.</p>
+  </div>
+</section>
+
+<div id="notice" hidden></div>
+<div id="photobar" hidden></div>
+<div id="toast" hidden></div>
+
+<dialog id="printDialog">
+  <h2>Export PDF</h2>
+  <p>Your browser's print window will open. To get a print-ready PDF:</p>
+  <ol>
+    <li>Destination: <b>Save as PDF</b></li>
+    <li>Paper size: <b>A4</b> · Margins: <b>None</b></li>
+    <li>Turn on <b>Background graphics</b> (under "More settings")</li>
+  </ol>
+  <p class="hint" id="printWarn"></p>
+  <div class="dialog-actions">
+    <button class="ghost" value="cancel" id="printCancel">Cancel</button>
+    <button class="primary" id="printGo">Open print window</button>
+  </div>
+</dialog>
+
+<dialog id="orphanDialog">
+  <h2>Changes that don't fit the new layout</h2>
+  <p>These photos and text edits were made on the previous layout but have no matching place in this one. Copy anything you still need, then discard them.</p>
+  <div id="orphanList"></div>
+  <div class="dialog-actions">
+    <button class="ghost" id="orphanKeep">Keep for now</button>
+    <button class="danger" id="orphanDiscard">Discard these</button>
+  </div>
+</dialog>
+
+<input type="file" id="zipInput" accept=".zip,application/zip" hidden>
+<input type="file" id="folderInput" webkitdirectory hidden>
+<input type="file" id="photoInput" accept="image/*" hidden>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
