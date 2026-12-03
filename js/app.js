@@ -2,6 +2,7 @@ import { readZip, writeZip } from './zip.js';
 import { normalizeDesignFiles, buildDesignModel } from './design.js';
 import { renderPage, updateSlot, findOverflow, markOverflow, markRemote, pageKey, parsePos } from './page.js';
 import { Sync, uploadFile, fileUrl } from './sync.js';
+import { mountLayers, paintSelection, editText, focusNote, elementPath, elementAt, pageRectOf, screenRect, hostBox, newId, PAGE_W, PAGE_H } from './layers.js';
 
 const $ = (s) => document.querySelector(s);
 const MAX_PHOTO_PX = 2400;             // long edge; full-width A4 at 300 dpi is ~2480 px
@@ -22,7 +23,15 @@ const state = {
   current: 1,
   dirtyPages: new Set(),  // pages to re-render once nobody here is typing on them
   busySlots: new Set(),
+  layers: new Map(),      // page key -> { el, ink, note, hide }: things drawn over the design
+  selection: null,        // { page, kind: 'el'|'design'|'text', id|path|tkey }
+  mode: { mode: 'edit', tool: 'pen', color: '#1F1D1A', finger: false },
+  interacting: new Set(), // pages where this person is dragging, drawing or typing in a layer
+  layersDirty: new Set(),
+  history: { undo: [], redo: [] },
+  showNotes: localStorage.getItem('yb-show-notes') !== '0',
 };
+const LAYER_KINDS = new Set(['el', 'ink', 'note', 'hide']);
 
 // ================================================================ start
 async function boot() {
@@ -96,6 +105,17 @@ async function startApp() {
 // ================================================================ shared items
 function setItem(key, v) {
   if (v == null) state.items.delete(key); else state.items.set(key, v);
+  const k = parseKey(key);
+  if (LAYER_KINDS.has(k.kind)) {
+    const m = layerData(k.pk)[k.kind];
+    if (v == null) m.delete(k.id); else m.set(k.id, v);
+  }
+}
+
+function layerData(pk) {
+  let L = state.layers.get(pk);
+  if (!L) state.layers.set(pk, (L = { el: new Map(), ink: new Map(), note: new Map(), hide: new Map() }));
+  return L;
 }
 
 function rebuildContent() {
@@ -114,6 +134,8 @@ function parseKey(key) {
     const i = rest.indexOf(':');
     return { kind: 'text', pk: rest.slice(0, i), tkey: rest.slice(i + 1), page: parseInt(rest.slice(1, i), 10) };
   }
+  const m = /^(el|ink|note|hide):(p\d+):(.+)$/.exec(key);
+  if (m) return { kind: m[1], pk: m[2], id: m[3], page: parseInt(m[2].slice(1), 10) };
   return { kind: key };
 }
 
@@ -134,10 +156,70 @@ function setShared(key, value) {
   state.sync.set(key, value);
 }
 
+/**
+ * A change made here that can be undone. changes: [[key, value]], value null = remove.
+ * Text typed into the design is left to the browser's own undo.
+ */
+function commit(changes, { record = true, before: given } = {}) {
+  const entry = [];
+  for (const [k, v] of changes) {
+    const cur = state.items.has(k) ? state.items.get(k) : null;
+    // `given` lets an edit that was saved bit by bit while typing become one undo step
+    const before = given && k in given ? given[k] : cur;
+    const same = JSON.stringify(cur) === JSON.stringify(v ?? null);
+    if (same && JSON.stringify(before) === JSON.stringify(v ?? null)) continue;
+    entry.push({ k, before, after: v ?? null });
+    if (!same) setShared(k, v ?? null);
+  }
+  if (!entry.length) return;
+  if (record) {
+    state.history.undo.push(entry);
+    if (state.history.undo.length > 200) state.history.undo.shift();
+    state.history.redo = [];
+  }
+  afterChange(entry.map((e) => e.k));
+}
+
+function undo() {
+  const e = state.history.undo.pop();
+  if (!e) return toast('Nothing to undo.');
+  for (const x of [...e].reverse()) setShared(x.k, x.before);
+  state.history.redo.push(e);
+  afterChange(e.map((x) => x.k));
+}
+
+function redo() {
+  const e = state.history.redo.pop();
+  if (!e) return;
+  for (const x of e) setShared(x.k, x.after);
+  state.history.undo.push(e);
+  afterChange(e.map((x) => x.k));
+}
+
+/** Bring the pages up to date after keys changed (here, by undo, or by someone else). */
+function afterChange(keys) {
+  const pages = new Set();
+  const layerPages = new Set();
+  for (const key of keys) {
+    const k = parseKey(key);
+    if (k.kind === 'photo') updatePhotoInPlace(k.slot, k.page) || pages.add(k.page);
+    else if (k.kind === 'text') updateTextInPlace(k, state.items.get(key)) || pages.add(k.page);
+    else if (LAYER_KINDS.has(k.kind)) layerPages.add(k.page);
+  }
+  for (const n of pages) refreshPage(n);
+  for (const n of layerPages) if (!pages.has(n)) remountLayers(n);
+  for (const n of new Set([...pages, ...layerPages])) updateStatus(n);
+  updateNotesUi();
+  updateUndoUi();
+  if (state.selection && !selectionExists(state.selection)) select(null);
+  else showElbar();
+}
+
 /** Changes made by someone else. */
 async function applyRemote(changes) {
   let designChange = null;
   const pages = new Set();
+  const layerPages = new Set();
   for (const c of changes) {
     setItem(c.key, c.v);
     if (c.key === 'design') { designChange = c; continue; }
@@ -145,6 +227,7 @@ async function applyRemote(changes) {
     const k = parseKey(c.key);
     if (k.kind === 'text') updateTextInPlace(k, c.v) || pages.add(k.page);
     else if (k.kind === 'photo') updatePhotoInPlace(k.slot, k.page) || pages.add(k.page);
+    else if (LAYER_KINDS.has(k.kind)) layerPages.add(k.page);
   }
   if (designChange) {
     if (designChange.v && designChange.v.id !== state.design?.id) {
@@ -154,8 +237,37 @@ async function applyRemote(changes) {
     return;
   }
   for (const n of pages) refreshPage(n);
+  for (const n of layerPages) if (!pages.has(n)) remountLayers(n);
   updateAllStatus();
+  updateNotesUi();
+  if (state.selection && !selectionExists(state.selection)) select(null);
+  else showElbar();
 }
+
+function remountLayers(num) {
+  const host = state.hosts.get(num);
+  if (!host || !state.results.has(num)) return;
+  if (state.interacting.has(num)) { state.layersDirty.add(num); return; }
+  state.layersDirty.delete(num);
+  mountLayers(host, num, layerData(pageKey(num)), layerCtx);
+}
+
+const layerCtx = {
+  mode: () => state.mode,
+  selected: () => state.selection,
+  select: (s) => select(s),
+  commit: (changes, opts) => commit(changes, opts),
+  setInteracting: (num, on) => {
+    if (on) { state.interacting.add(num); return; }
+    state.interacting.delete(num);
+    if (state.dirtyPages.has(num)) setTimeout(() => refreshPage(num), 30);
+    else if (state.layersDirty.has(num)) remountLayers(num);
+  },
+  addNote: (num, p) => addNote(num, p),
+  onMove: () => placeElbar(),
+  get me() { return state.me; },
+  photoUrl: (id) => photoUrl(id),
+};
 
 function updateTextInPlace(k, html) {
   const r = state.results.get(k.page);
@@ -181,7 +293,7 @@ function updatePhotoInPlace(slot, num) {
 function refreshPage(num) {
   if (!state.hosts.has(num)) return;
   const host = state.hosts.get(num);
-  if (host.shadowRoot?.activeElement) { state.dirtyPages.add(num); return; }
+  if (host.shadowRoot?.activeElement || state.interacting.has(num)) { state.dirtyPages.add(num); return; }
   state.dirtyPages.delete(num);
   if (bar.slot?.page.num === num) hidePhotobar(true);
   renderOne(num);
@@ -262,6 +374,8 @@ function renderAll() {
   buildNav();
   watchCurrentPage();
   updateAllStatus();
+  updateNotesUi();
+  updateUndoUi();
 }
 
 function renderOne(num) {
@@ -281,11 +395,20 @@ function renderOne(num) {
     },
     onFocus: (n, key) => {
       state.sync.setPresence({ page: n, focus: key });
-      if (!key) setTimeout(() => { if (state.dirtyPages.has(n)) refreshPage(n); }, 50);
+      if (key) select({ page: n, kind: 'text', tkey: key.slice(5) });
+      else setTimeout(() => {
+        if (state.selection?.kind === 'text' && !state.hosts.get(n)?.shadowRoot.activeElement) select(null);
+        if (state.dirtyPages.has(n)) refreshPage(n);
+      }, 50);
     },
     onMigrate: (from, to, rec) => { setShared('photo:' + from, null); setShared('photo:' + to, rec); },
   });
   state.results.set(num, result);
+  host.classList.toggle('notes-mode', state.mode.mode === 'notes');
+  host.classList.toggle('finger', state.mode.finger);
+  host.classList.toggle('notes-hidden', !state.showNotes);
+  state.layersDirty.delete(num);
+  mountLayers(host, num, layerData(pageKey(num)), layerCtx);
   for (const s of result.slots) if (state.busySlots.has(s.key)) s.el.classList.add('yb-busy');
   checkOverflow(num);
   showRemoteMarks(num);
@@ -355,7 +478,7 @@ function watchCurrentPage() {
     document.querySelector('.nav-item.current')?.scrollIntoView({ block: 'nearest' });
     state.sync.setPresence({ page: cur, focus: state.sync.presence.focus });
   };
-  canvas.onscroll = () => { cancelAnimationFrame(update.f); update.f = requestAnimationFrame(update); placePhotobar(); };
+  canvas.onscroll = () => { cancelAnimationFrame(update.f); update.f = requestAnimationFrame(update); placePhotobar(); placeElbar(); };
   update();
 }
 
@@ -366,10 +489,15 @@ function step(dir) {
   if (next) goTo(next.num);
 }
 
+const emptySlots = (r) => (r ? r.slots.filter((s) => ((s.kind === 'placeholder' && !s.replaced) || s.removed) && !s.el.closest('[data-yb-hidden]')) : []);
+
 function pageStatus(num) {
   const r = state.results.get(num);
+  const L = state.layers.get(pageKey(num));
   return {
-    empty: r ? r.slots.filter((s) => s.kind === 'placeholder' && !s.replaced).length : 0,
+    empty: emptySlots(r).length,
+    notes: L ? [...L.note.values()].filter((n) => !n.done).length + (L.ink.size ? 1 : 0) : 0,
+    hidden: L ? L.hide.size : 0,
     overflow: state.overflow.get(num) || 0,
     viewers: state.people.filter((p) => p.page === num),
   };
@@ -383,6 +511,7 @@ function updateStatus(num) {
     for (const p of st.viewers.slice(0, 2)) navItem.appendChild(avatar(p.name, 'mini-avatar'));
     if (st.overflow) navItem.appendChild(Object.assign(document.createElement('span'), { className: 'dot orange', title: 'Text doesn’t fit' }));
     if (st.empty) navItem.appendChild(Object.assign(document.createElement('span'), { className: 'dot amber', title: `${st.empty} empty photo box${st.empty > 1 ? 'es' : ''}` }));
+    if (st.notes) navItem.appendChild(Object.assign(document.createElement('span'), { className: 'dot blue', title: 'Has notes' }));
   }
   const info = document.querySelector(`#page-${num} .page-meta .info`);
   if (info) {
@@ -395,6 +524,11 @@ function updateStatus(num) {
     }
     if (st.overflow) info.appendChild(Object.assign(document.createElement('span'), { className: 'tag orange', textContent: 'Text doesn’t fit' }));
     if (st.empty) info.appendChild(Object.assign(document.createElement('span'), { className: 'tag amber', textContent: `${st.empty} photo${st.empty > 1 ? 's' : ''} to add` }));
+    if (st.hidden) {
+      const b = Object.assign(document.createElement('button'), { className: 'tag link', textContent: `${st.hidden} removed · Restore`, title: 'Put back the parts of the design removed from this page' });
+      b.onclick = () => commit([...layerData(pageKey(num)).hide.keys()].map((p) => [`hide:${pageKey(num)}:${p}`, null]));
+      info.appendChild(b);
+    }
   }
   updateChecklist();
 }
@@ -415,7 +549,7 @@ function drawChecklist() {
   const emptyPages = [];
   const overPages = [];
   for (const [n, r] of state.results) {
-    const e = r.slots.filter((s) => s.kind === 'placeholder' && !s.replaced).length;
+    const e = emptySlots(r).length;
     if (e) { empty += e; emptyPages.push(n); }
     if (state.overflow.get(n)) overPages.push(n);
   }
@@ -527,7 +661,7 @@ async function setPhoto(slot, file) {
     const { blob, aspect, w } = await processImage(file);
     const id = crypto.randomUUID();
     await uploadFile(`photos/${id}.jpg`, blob);
-    setShared('photo:' + key, { id, aspect, name: file.name.slice(0, 120) });
+    commit([['photo:' + key, { id, aspect, name: file.name.slice(0, 120) }]]);
     toast(w < 1200 ? `Photo added. It’s quite small (${w}px wide), so it may look soft in print.` : 'Photo added.');
   } catch (e) {
     toast(e.message, true);
@@ -540,10 +674,29 @@ async function setPhoto(slot, file) {
 }
 
 function resetSlot(slot) {
-  setShared('photo:' + slot.key, null);
   hidePhotobar(true);
-  updatePhotoInPlace(slot.key, slot.page.num) || refreshPage(slot.page.num);
-  updateStatus(slot.page.num);
+  commit([['photo:' + slot.key, null]]);
+}
+
+/** Take the photo out and leave an empty box in its place. */
+function removePhoto(slot) {
+  hidePhotobar(true);
+  commit([['photo:' + slot.key, { removed: true }]]);
+  toast('Photo removed. Undo brings it back.');
+}
+
+/** Remove the whole box from the page (the frame, not only the photo). */
+function deleteSlotBox(slot) {
+  const shadow = state.hosts.get(slot.page.num)?.shadowRoot;
+  if (!shadow) return;
+  let target = slot.el;
+  const p = slot.el.parentElement;
+  if (slot.kind === 'photo' && p && p.parentNode !== shadow && p.children.length === 1 && p.offsetWidth * p.offsetHeight < 0.6 * PAGE_W * PAGE_H) target = p;
+  const path = elementPath(shadow, target);
+  if (!path) return;
+  hidePhotobar(true);
+  commit([[`hide:${pageKey(slot.page.num)}:${path}`, true]]);
+  toast('Box removed. Use Undo, or “Restore” above the page, to bring it back.');
 }
 
 // ---- photo toolbar
@@ -551,19 +704,34 @@ const bar = { slot: null, hideT: 0, adjusting: null };
 const ICONS = {
   add: '<svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
   replace: '<svg viewBox="0 0 24 24"><path d="M4 7h11l-3-3M20 17H9l3 3"/></svg>',
+  remove: '<svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 15l4-4 4 4M14 13l2-2 4 4M3 3l18 18"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
+  front: '<svg viewBox="0 0 24 24"><path d="M5 4h14M12 20V9m0 0l-4 4m4-4l4 4"/></svg>',
+  back: '<svg viewBox="0 0 24 24"><path d="M5 20h14M12 4v11m0 0l-4-4m4 4l4-4"/></svg>',
+  copy: '<svg viewBox="0 0 24 24"><path d="M9 9h10v10H9z"/><path d="M5 15V5h10"/></svg>',
+  bold: '<svg viewBox="0 0 24 24"><path d="M7 5h6a3.5 3.5 0 010 7H7zM7 12h7a3.5 3.5 0 010 7H7z"/></svg>',
+  italic: '<svg viewBox="0 0 24 24"><path d="M10 5h8M6 19h8M14 5l-4 14"/></svg>',
+  left: '<svg viewBox="0 0 24 24"><path d="M4 6h16M4 10h10M4 14h16M4 18h10"/></svg>',
+  center: '<svg viewBox="0 0 24 24"><path d="M4 6h16M7 10h10M4 14h16M7 18h10"/></svg>',
+  right: '<svg viewBox="0 0 24 24"><path d="M4 6h16M10 10h10M4 14h16M10 18h10"/></svg>',
+  corner: '<svg viewBox="0 0 24 24"><path d="M5 19V11a6 6 0 016-6h8"/></svg>',
   move: '<svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M12 3l-3 3m3-3l3 3M12 21l-3-3m3 3l3-3M3 12l3-3m-3 3l3 3M21 12l-3-3m3 3l-3 3"/></svg>',
   undo: '<svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3"/></svg>',
   check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
 };
 
+let lastPointer = 'mouse';
 function bindSlot(slot) {
   const el = slot.el;
-  el.addEventListener('mouseenter', () => showPhotobar(slot));
-  el.addEventListener('mouseleave', () => scheduleHide());
+  el.addEventListener('pointerdown', (e) => { lastPointer = e.pointerType; }, true);
+  // hover only for a real mouse; on iPad and phones the toolbar opens with a tap
+  el.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse' && state.mode.mode === 'edit' && !state.selection) showPhotobar(slot); });
+  el.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') scheduleHide(); });
   el.addEventListener('click', (e) => {
-    if (bar.adjusting) return;
+    if (bar.adjusting || state.mode.mode !== 'edit') return;
     e.preventDefault();
-    if (slot.kind === 'placeholder' && !slot.replaced) pickPhoto(slot);
+    const empty = (slot.kind === 'placeholder' && !slot.replaced) || slot.removed;
+    if (empty && lastPointer === 'mouse') pickPhoto(slot);
     else showPhotobar(slot);
   });
   el.addEventListener('dragover', (e) => {
@@ -606,12 +774,16 @@ function showPhotobar(slot) {
   if (bar.adjusting === slot) {
     pb.appendChild(Object.assign(document.createElement('span'), { className: 'hint', textContent: 'Drag the photo to choose what shows' }));
     btn('check', 'Done', () => stopAdjust(), 'primary');
-  } else if (slot.kind === 'placeholder' && !slot.replaced) {
+  } else if ((slot.kind === 'placeholder' && !slot.replaced) || slot.removed) {
     btn('add', 'Add photo', () => pickPhoto(slot), 'primary');
+    if (slot.removed) btn('undo', 'Original', () => resetSlot(slot));
+    btn('trash', 'Delete box', () => deleteSlotBox(slot));
   } else {
     btn('replace', 'Replace', () => pickPhoto(slot));
     if (canAdjust(slot)) btn('move', 'Reposition', () => startAdjust(slot));
-    if (slot.changed) btn('undo', slot.kind === 'placeholder' ? 'Remove' : 'Undo', () => resetSlot(slot));
+    btn('remove', 'Remove', () => (slot.kind === 'placeholder' ? resetSlot(slot) : removePhoto(slot)));
+    if (slot.kind === 'photo' && slot.changed) btn('undo', 'Original', () => resetSlot(slot));
+    btn('trash', 'Delete box', () => deleteSlotBox(slot));
   }
   pb.hidden = false;
   placePhotobar();
@@ -647,9 +819,14 @@ function hidePhotobar(force) {
   bar.slot = null;
 }
 
+// Stops iPad Safari from scrolling the page while a photo is being repositioned.
+const noScroll = (e) => e.preventDefault();
+
 function startAdjust(slot) {
   bar.adjusting = slot;
   slot.el.classList.add('yb-adjust');
+  slot.el.addEventListener('touchstart', noScroll, { passive: false });
+  slot.el.addEventListener('touchmove', noScroll, { passive: false });
   state.sync.setPresence({ page: slot.page.num, focus: 'photo:' + slot.key });
   showPhotobar(slot);
 }
@@ -659,6 +836,8 @@ function stopAdjust(silent) {
   if (!s) return;
   bar.adjusting = null;
   s.el.classList.remove('yb-adjust');
+  s.el.removeEventListener('touchstart', noScroll);
+  s.el.removeEventListener('touchmove', noScroll);
   state.sync.setPresence({ page: s.page.num, focus: null });
   if (!silent) showPhotobar(s);
 }
@@ -666,11 +845,16 @@ function stopAdjust(silent) {
 function startDrag(slot, e) {
   if (bar.adjusting !== slot || !slot.img) return;
   e.preventDefault();
+  e.stopPropagation();
   const img = slot.img;
-  const r = img.getBoundingClientRect();
-  const nw = img.naturalWidth, nh = img.naturalHeight;
-  const scale = Math.max(r.width / nw, r.height / nh);
-  const overX = nw * scale - r.width, overY = nh * scale - r.height;
+  const el = slot.el;
+  try { el.setPointerCapture(e.pointerId); } catch { /* not supported */ }
+  const z = state.zoom || 1;
+  const w = img.offsetWidth, h = img.offsetHeight;
+  const nw = img.naturalWidth || w, nh = img.naturalHeight || h;
+  const scale = Math.max(w / nw, h / nh);
+  // how far the photo can travel, in screen pixels
+  const overX = (nw * scale - w) * z, overY = (nh * scale - h) * z;
   const start = parsePos(img);
   const sx = e.clientX, sy = e.clientY;
   const clamp = (v) => Math.max(0, Math.min(100, v));
@@ -683,14 +867,443 @@ function startDrag(slot, e) {
     img.style.objectPosition = `${pos.x.toFixed(1)}% ${pos.y.toFixed(1)}%`;
   };
   const up = () => {
-    removeEventListener('pointermove', move);
-    removeEventListener('pointerup', up);
+    el.removeEventListener('pointermove', move);
+    el.removeEventListener('pointerup', up);
+    el.removeEventListener('pointercancel', up);
+    if (pos === start) return;
     const rec = { ...(state.content.photos[slot.key] || {}), pos: { x: +pos.x.toFixed(1), y: +pos.y.toFixed(1) } };
     setShared('photo:' + slot.key, rec);
+    state.history.undo.push([{ k: 'photo:' + slot.key, before, after: rec }]);
+    state.history.redo = [];
+    updateUndoUi();
     slot.changed = true;
   };
-  addEventListener('pointermove', move);
-  addEventListener('pointerup', up);
+  const before = state.items.get('photo:' + slot.key) ?? null;
+  el.addEventListener('pointermove', move);
+  el.addEventListener('pointerup', up);
+  el.addEventListener('pointercancel', up);
+}
+
+// ================================================================ selection & element toolbar
+const SWATCHES = ['#1F1D1A', '#FFFFFF', '#9E1B32', '#C9A227', '#2F6B4F', '#2E5C8A', '#F4EFE6', '#E8D9B5', '#F2C4CE', '#BFD8C9'];
+const FONT_NAMES = { serif: 'Serif', sans: 'Sans', hand: 'Handwritten' };
+
+function select(s) {
+  const prev = state.selection;
+  if (!prev && !s) return;
+  state.selection = s;
+  for (const n of new Set([prev?.page, s?.page])) { const h = n && state.hosts.get(n); if (h) paintSelection(h, s); }
+  if (s && s.kind !== 'text') hidePhotobar(true);
+  showElbar();
+}
+
+function selectionExists(s) {
+  const L = state.layers.get(pageKey(s.page));
+  if (s.kind === 'el') return !!L?.el.has(s.id);
+  if (s.kind === 'design') return !L?.hide.has(s.path) && !!selectionNode(s);
+  return !!selectionNode(s);
+}
+
+function selectionNode(s) {
+  const host = state.hosts.get(s?.page);
+  const shadow = host?.shadowRoot;
+  if (!shadow) return null;
+  if (s.kind === 'el') return [...shadow.querySelectorAll('.yb-el')].find((d) => d.dataset.id === s.id) || null;
+  if (s.kind === 'design') return elementAt(shadow, s.path);
+  if (s.kind === 'text') return state.results.get(s.page)?.texts.find((t) => t.key === s.tkey)?.el || null;
+  return null;
+}
+
+const elKey = (s) => `el:${pageKey(s.page)}:${s.id}`;
+const elRec = (s) => state.layers.get(pageKey(s.page))?.el.get(s.id);
+const zRange = (pk) => { const zs = [...layerData(pk).el.values()].map((r) => r.z || 0); return { max: Math.max(0, ...zs), min: Math.min(0, ...zs) }; };
+
+function updateEl(patch) {
+  const s = state.selection;
+  const rec = s?.kind === 'el' && elRec(s);
+  if (rec) commit([[elKey(s), { ...rec, ...patch }]]);
+}
+
+function deleteSelection() {
+  const s = state.selection;
+  if (!s) return;
+  if (s.kind === 'el') commit([[elKey(s), null]]);
+  else {
+    const host = state.hosts.get(s.page);
+    const node = selectionNode(s);
+    const path = s.kind === 'design' ? s.path : node && elementPath(host.shadowRoot, node);
+    if (!path) return;
+    node?.blur?.();
+    commit([[`hide:${pageKey(s.page)}:${path}`, true]]);
+    toast('Removed from the page. Use Undo, or “Restore” above the page, to bring it back.');
+  }
+  select(null);
+}
+
+function duplicateSelection() {
+  const s = state.selection;
+  const rec = s?.kind === 'el' && elRec(s);
+  if (!rec) return;
+  const id = newId();
+  commit([[`el:${pageKey(s.page)}:${id}`, { ...rec, x: rec.x + 16, y: rec.y + 16, z: zRange(pageKey(s.page)).max + 1 }]]);
+  select({ page: s.page, kind: 'el', id });
+}
+
+function showElbar() {
+  const eb = $('#elbar');
+  const s = state.selection;
+  eb.innerHTML = '';
+  if (!s || state.mode.mode !== 'edit' || !selectionNode(s)) { eb.hidden = true; return; }
+  const btn = (icon, text, fn, cls, title) => {
+    const b = document.createElement('button');
+    if (icon) b.innerHTML = ICONS[icon];
+    if (text) b.append(text);
+    if (cls) b.className = cls;
+    if (title) { b.title = title; b.setAttribute('aria-label', title); }
+    b.addEventListener('pointerdown', (e) => e.preventDefault()); // keep the text being edited focused
+    b.onclick = (e) => { e.stopPropagation(); fn(b); };
+    eb.appendChild(b);
+    return b;
+  };
+  const sep = () => eb.appendChild(Object.assign(document.createElement('span'), { className: 'sep' }));
+  if (s.kind === 'text') {
+    btn('trash', 'Remove text box', deleteSelection, '', 'Remove this text box from the page');
+  } else if (s.kind === 'design') {
+    eb.appendChild(Object.assign(document.createElement('span'), { className: 'hint', textContent: 'Part of the design' }));
+    btn('trash', 'Remove', deleteSelection, 'danger', 'Remove from the page');
+  } else {
+    const rec = elRec(s);
+    if (rec.type === 'text') {
+      const f = document.createElement('select');
+      f.title = 'Font';
+      for (const [k, v] of Object.entries(FONT_NAMES)) f.appendChild(Object.assign(document.createElement('option'), { value: k, textContent: v, selected: rec.font === k }));
+      f.onchange = () => updateEl({ font: f.value });
+      eb.appendChild(f);
+      btn(null, '−', () => updateEl({ size: Math.max(8, (rec.size || 16) - 2) }), 'sq', 'Smaller');
+      eb.appendChild(Object.assign(document.createElement('span'), { className: 'num', textContent: rec.size || 16 }));
+      btn(null, '+', () => updateEl({ size: Math.min(160, (rec.size || 16) + 2) }), 'sq', 'Larger');
+      btn('bold', '', () => updateEl({ bold: !rec.bold }), 'sq' + (rec.bold ? ' on' : ''), 'Bold');
+      btn('italic', '', () => updateEl({ italic: !rec.italic }), 'sq' + (rec.italic ? ' on' : ''), 'Italic');
+      const next = { left: 'center', center: 'right', right: 'left' };
+      btn(rec.align || 'left', '', () => updateEl({ align: next[rec.align || 'left'] }), 'sq', 'Alignment');
+    }
+    if (rec.type === 'image') btn('replace', 'Replace', () => pickFile((f) => replaceElementPhoto(s, f)));
+    if (rec.type !== 'image') {
+      const colour = rec.type === 'text' ? rec.color : rec.fill;
+      const c = btn(null, '', () => eb.classList.toggle('show-swatches'), 'sq', rec.type === 'text' ? 'Text colour' : 'Colour');
+      c.appendChild(Object.assign(document.createElement('i'), { className: 'swatch' })).style.background = colour || '#1F1D1A';
+    }
+    if (rec.type === 'rect' || rec.type === 'image') btn('corner', '', () => updateEl({ radius: rec.radius ? 0 : 18 }), 'sq' + (rec.radius ? ' on' : ''), 'Rounded corners');
+    sep();
+    btn('front', '', () => updateEl({ z: zRange(pageKey(s.page)).max + 1 }), 'sq', 'Bring to front');
+    btn('back', '', () => updateEl({ z: zRange(pageKey(s.page)).min - 1 }), 'sq', 'Send backward');
+    btn('copy', '', duplicateSelection, 'sq', 'Duplicate');
+    btn('trash', '', deleteSelection, 'sq danger', 'Delete');
+    if (rec.type !== 'image') {
+      const row = document.createElement('div');
+      row.className = 'swatches';
+      for (const c of SWATCHES) {
+        const b = Object.assign(document.createElement('button'), { title: c });
+        b.style.background = c;
+        b.addEventListener('pointerdown', (e) => e.preventDefault());
+        b.onclick = (e) => { e.stopPropagation(); updateEl(rec.type === 'text' ? { color: c } : { fill: c }); };
+        row.appendChild(b);
+      }
+      eb.appendChild(row);
+    }
+  }
+  eb.hidden = false;
+  placeElbar();
+}
+
+function placeElbar() {
+  const eb = $('#elbar');
+  const s = state.selection;
+  if (eb.hidden || !s) return;
+  const host = state.hosts.get(s.page);
+  let r;
+  if (s.kind === 'el') {
+    const node = selectionNode(s);
+    const rec = elRec(s);
+    if (!node || !rec) return;
+    r = screenRect(host, { x: parseFloat(node.style.left), y: parseFloat(node.style.top), w: parseFloat(node.style.width), h: parseFloat(node.style.height) });
+  } else {
+    const node = selectionNode(s);
+    if (!node) return;
+    r = screenRect(host, pageRectOf(host, node));
+  }
+  const gap = s.kind === 'el' ? 50 : 12;
+  let top = r.top - eb.offsetHeight - gap;
+  if (top < 70) top = Math.min(innerHeight - eb.offsetHeight - 70, r.bottom + 14);
+  eb.style.top = Math.max(70, top) + 'px';
+  eb.style.left = Math.max(8, Math.min(innerWidth - eb.offsetWidth - 8, r.left + r.width / 2 - eb.offsetWidth / 2)) + 'px';
+}
+
+// ================================================================ adding elements
+const PRESETS = {
+  heading: { type: 'text', w: 460, h: 64, text: 'Heading', font: 'serif', size: 44, color: '#9E1B32', align: 'center' },
+  body: { type: 'text', w: 320, h: 80, text: 'Add a little text here', font: 'sans', size: 16, color: '#1F1D1A', align: 'left' },
+  hand: { type: 'text', w: 320, h: 54, text: 'A handwritten note', font: 'hand', size: 32, color: '#1F1D1A', align: 'center' },
+  rect: { type: 'rect', w: 260, h: 170, fill: '#E8D9B5' },
+  rounded: { type: 'rect', w: 260, h: 170, fill: '#F4EFE6', radius: 18 },
+  circle: { type: 'ellipse', w: 170, h: 170, fill: '#9E1B32' },
+  line: { type: 'line', w: 320, h: 3, fill: '#1F1D1A' },
+  image: { type: 'image', w: 320, h: 240 },
+};
+
+/** The middle of the part of the page that is on screen, in page pixels. */
+function visibleCenter(num) {
+  const host = state.hosts.get(num);
+  const b = hostBox(host);
+  const cr = $('#canvas').getBoundingClientRect();
+  const top = Math.max(b.top, cr.top), bottom = Math.min(b.top + PAGE_H * b.z, cr.bottom);
+  const y = bottom > top ? ((top + bottom) / 2 - b.top) / b.z : PAGE_H / 2;
+  return { x: PAGE_W / 2, y: Math.max(40, Math.min(PAGE_H - 40, y)) };
+}
+
+function addElement(kind, extra = {}) {
+  const num = state.current;
+  if (!state.hosts.has(num)) return;
+  setMode('edit');
+  const pk = pageKey(num);
+  const rec = { ...PRESETS[kind], ...extra, rot: 0, z: zRange(pk).max + 1 };
+  const c = visibleCenter(num);
+  rec.x = Math.round(Math.max(0, Math.min(PAGE_W - rec.w, c.x - rec.w / 2)));
+  rec.y = Math.round(Math.max(0, Math.min(PAGE_H - rec.h, c.y - rec.h / 2)));
+  const id = newId();
+  commit([[`el:${pk}:${id}`, rec]]);
+  select({ page: num, kind: 'el', id });
+  if (rec.type === 'text') editText(state.hosts.get(num), id);
+}
+
+function pickFile(fn) {
+  const input = $('#photoInput');
+  input.value = '';
+  input.onchange = () => { if (input.files[0]) fn(input.files[0]); };
+  input.click();
+}
+
+async function uploadPhotoFile(file) {
+  toast('Uploading photo…');
+  const { blob, aspect, w } = await processImage(file);
+  const id = crypto.randomUUID();
+  await uploadFile(`photos/${id}.jpg`, blob);
+  toast(w < 1200 ? `Photo added. It’s quite small (${w}px wide), so it may look soft in print.` : 'Photo added.');
+  return { id, aspect };
+}
+
+async function addPhotoElement(file) {
+  try {
+    const { id, aspect } = await uploadPhotoFile(file);
+    let w = 340, h = w / aspect;
+    if (h > 420) { h = 420; w = h * aspect; }
+    addElement('image', { photo: id, w: Math.round(w), h: Math.round(h) });
+  } catch (e) { toast(e.message, true); }
+}
+
+async function replaceElementPhoto(s, file) {
+  try {
+    const { id, aspect } = await uploadPhotoFile(file);
+    const rec = elRec(s);
+    if (rec) commit([[elKey(s), { ...rec, photo: id, h: Math.round(rec.w / aspect) }]]);
+  } catch (e) { toast(e.message, true); }
+}
+
+function toggleAddMenu(force) {
+  const m = $('#addMenu');
+  m.hidden = force != null ? !force : !m.hidden;
+  $('#addBtn').classList.toggle('active', !m.hidden);
+}
+
+// ================================================================ notes: Apple Pencil, sticky notes
+const PENS = [['#1F1D1A', 'Black'], ['#C62828', 'Red'], ['#1E5BD8', 'Blue'], ['#2E7D32', 'Green']];
+const NOTE_ICONS = {
+  pencil: '<svg viewBox="0 0 24 24"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 00-3-3l-10 10L4 20zM14 7l3 3"/></svg>',
+  hl: '<svg viewBox="0 0 24 24"><path d="M9 15l-3 5h6l1-2M9 15l7-11 4 3-7 11zM9 15l4 3"/></svg>',
+  eraser: '<svg viewBox="0 0 24 24"><path d="M8 20h12M5.5 14.5l8-8a2 2 0 012.8 0l2.2 2.2a2 2 0 010 2.8L11 19H8z"/></svg>',
+  note: '<svg viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5zM13 20v-6h6"/></svg>',
+  hand: '<svg viewBox="0 0 24 24"><path d="M8 13V5.5a1.5 1.5 0 013 0V12m0-1.5V4a1.5 1.5 0 013 0v7m0-5a1.5 1.5 0 013 0v7.5c0 4-2.5 6.5-6 6.5-2.6 0-4.1-1.2-5.4-3.2L4.3 13a1.4 1.4 0 012.3-1.6L8 13"/></svg>',
+};
+
+function setMode(mode) {
+  if (state.mode.mode === mode) return;
+  state.mode.mode = mode;
+  const on = mode === 'notes';
+  if (on) {
+    select(null);
+    hidePhotobar(true);
+    toggleAddMenu(false);
+    state.hosts.forEach((h) => h.shadowRoot?.activeElement?.blur());
+    if (!state.showNotes) setShowNotes(true);
+  }
+  document.body.classList.toggle('notes-on', on);
+  state.hosts.forEach((h) => h.classList.toggle('notes-mode', on));
+  $('#notesModeBtn').classList.toggle('active', on);
+  $('#inkbar').hidden = !on;
+  drawInkbar();
+}
+
+function setTool(tool, color) {
+  state.mode.tool = tool;
+  if (color) state.mode.color = color;
+  state.hosts.forEach((h) => h.classList.toggle('erasing', tool === 'eraser'));
+  drawInkbar();
+}
+
+function drawInkbar() {
+  const ib = $('#inkbar');
+  if (ib.hidden) return;
+  const m = state.mode;
+  ib.innerHTML = '';
+  const btn = (html, title, fn, cls = '') => {
+    const b = document.createElement('button');
+    b.innerHTML = html;
+    b.title = title;
+    b.setAttribute('aria-label', title);
+    b.className = cls;
+    b.onclick = fn;
+    ib.appendChild(b);
+    return b;
+  };
+  const sep = () => ib.appendChild(Object.assign(document.createElement('span'), { className: 'sep' }));
+  for (const [c, name] of PENS) {
+    btn(`<i class="pen-dot" style="background:${c}"></i>`, `${name} pen`, () => setTool('pen', c), m.tool === 'pen' && m.color === c ? 'on' : '');
+  }
+  btn(NOTE_ICONS.hl, 'Highlighter', () => setTool('hl'), m.tool === 'hl' ? 'on' : '');
+  btn(NOTE_ICONS.eraser, 'Eraser', () => setTool('eraser'), m.tool === 'eraser' ? 'on' : '');
+  sep();
+  btn(NOTE_ICONS.note + '<span>Sticky</span>', 'Sticky note: tap the page where it should go', () => setTool('note'), 'wide' + (m.tool === 'note' ? ' on' : ''));
+  btn(NOTE_ICONS.hand, m.finger ? 'Finger draws (tap to scroll with finger instead)' : 'Finger scrolls (tap to draw with finger)', () => {
+    m.finger = !m.finger;
+    state.hosts.forEach((h) => h.classList.toggle('finger', m.finger));
+    toast(m.finger ? 'Your finger now draws too. Tap the hand again to scroll with it.' : 'Your finger scrolls; Apple Pencil writes.');
+    drawInkbar();
+  }, m.finger ? 'on' : '');
+  sep();
+  btn('<span>Done</span>', 'Leave notes mode', () => setMode('edit'), 'done');
+}
+
+function addNote(num, p) {
+  const id = newId();
+  commit([[`note:${pageKey(num)}:${id}`, { x: Math.round(Math.max(0, Math.min(PAGE_W - 120, p.x - 16))), y: Math.round(Math.max(0, Math.min(PAGE_H - 60, p.y - 12))), text: '', by: state.me, at: Date.now(), done: false }]]);
+  if (state.mode.tool === 'note') setTool('pen');
+  requestAnimationFrame(() => focusNote(state.hosts.get(num), id));
+}
+
+function setShowNotes(on) {
+  state.showNotes = on;
+  localStorage.setItem('yb-show-notes', on ? '1' : '0');
+  state.hosts.forEach((h) => h.classList.toggle('notes-hidden', !on));
+  $('#showNotesToggle').checked = on;
+}
+
+function updateNotesUi() {
+  let count = 0;
+  for (const L of state.layers.values()) {
+    for (const n of L.note.values()) if (!n.done) count++;
+    if (L.ink.size) count++;
+  }
+  const c = $('#notesCount');
+  c.textContent = count || '';
+  c.hidden = !count;
+  if (!$('#notesPanel').hidden) drawNotesPanel();
+}
+
+const ago = (t) => {
+  const m = Math.round((Date.now() - t) / 60000);
+  if (!t || m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h ago`;
+  return new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+};
+
+function drawNotesPanel() {
+  const list = $('#notesList');
+  list.innerHTML = '';
+  const pages = [...state.layers.entries()].map(([pk, L]) => ({ pk, num: parseInt(pk.slice(1), 10), L })).filter((p) => p.L.note.size || p.L.ink.size).sort((a, b) => a.num - b.num);
+  const titleOf = (num) => state.model?.pages.find((p) => p.num === num)?.title || '';
+  const done = [];
+  for (const { pk, num, L } of pages) {
+    const open = [...L.note].filter(([, n]) => !n.done).sort((a, b) => a[1].y - b[1].y);
+    for (const [id, n] of L.note) if (n.done) done.push({ pk, num, id, n });
+    if (!open.length && !L.ink.size) continue;
+    const g = document.createElement('section');
+    g.className = 'np-page';
+    const h = document.createElement('button');
+    h.className = 'np-title';
+    h.innerHTML = '<b></b><span></span><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>';
+    h.querySelector('b').textContent = `Page ${num}`;
+    h.querySelector('span').textContent = titleOf(num);
+    h.onclick = () => goTo(num);
+    g.appendChild(h);
+    for (const [id, n] of open) g.appendChild(noteRow(pk, num, id, n));
+    if (L.ink.size) {
+      const row = document.createElement('div');
+      row.className = 'np-row ink';
+      const who = [...new Set([...L.ink.values()].map((x) => x.by).filter(Boolean))].join(', ');
+      row.innerHTML = NOTE_ICONS.pencil;
+      const t = document.createElement('div');
+      t.className = 'np-text';
+      t.textContent = `${L.ink.size} pencil mark${L.ink.size > 1 ? 's' : ''}`;
+      t.appendChild(Object.assign(document.createElement('small'), { textContent: who }));
+      t.onclick = () => goTo(num);
+      const clear = Object.assign(document.createElement('button'), { className: 'btn-mini', textContent: 'Clear' });
+      clear.title = 'Clear the pencil marks on this page (Undo brings them back)';
+      clear.onclick = () => commit([...L.ink.keys()].map((id) => [`ink:${pk}:${id}`, null]));
+      row.append(t, clear);
+      g.appendChild(row);
+    }
+    list.appendChild(g);
+  }
+  if (!list.children.length) {
+    list.appendChild(Object.assign(document.createElement('p'), { className: 'np-empty', innerHTML: 'Nothing to follow up.<br>Tap <b>Notes</b> in the bar at the bottom to write on a page with Apple Pencil, or add a sticky note.' }));
+  }
+  if (done.length) {
+    const g = document.createElement('section');
+    g.className = 'np-page done';
+    const h = document.createElement('div');
+    h.className = 'np-sub';
+    h.append(`Done (${done.length})`);
+    const clear = Object.assign(document.createElement('button'), { className: 'btn-mini', textContent: 'Delete all' });
+    clear.onclick = () => commit(done.map((d) => [`note:${d.pk}:${d.id}`, null]));
+    h.appendChild(clear);
+    g.appendChild(h);
+    for (const d of done) g.appendChild(noteRow(d.pk, d.num, d.id, d.n, true));
+    list.appendChild(g);
+  }
+}
+
+function noteRow(pk, num, id, n, showPage) {
+  const row = document.createElement('div');
+  row.className = 'np-row' + (n.done ? ' is-done' : '');
+  const cb = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !!n.done, title: n.done ? 'Mark as not done' : 'Mark as done' });
+  cb.onchange = () => commit([[`note:${pk}:${id}`, { ...n, done: cb.checked }]]);
+  const t = document.createElement('div');
+  t.className = 'np-text';
+  t.textContent = n.text?.trim() || 'Empty note';
+  if (!n.text?.trim()) t.classList.add('muted');
+  t.appendChild(Object.assign(document.createElement('small'), { textContent: [n.by, showPage ? `page ${num}` : '', ago(n.at)].filter(Boolean).join(' · ') }));
+  t.onclick = () => {
+    goTo(num);
+    if (!state.showNotes) setShowNotes(true);
+    setTimeout(() => focusNote(state.hosts.get(num), id, true), 450);
+  };
+  row.append(cb, t);
+  return row;
+}
+
+function toggleNotesPanel(force) {
+  const p = $('#notesPanel');
+  p.hidden = force != null ? !force : !p.hidden;
+  document.body.classList.toggle('panel-open', !p.hidden);
+  $('#notesPanelBtn').classList.toggle('active', !p.hidden);
+  if (!p.hidden) drawNotesPanel();
+}
+
+function updateUndoUi() {
+  $('#undoBtn').disabled = !state.history.undo.length;
+  $('#redoBtn').disabled = !state.history.redo.length;
 }
 
 // ================================================================ layout upload, backup, restore
@@ -759,6 +1372,7 @@ async function downloadBackup() {
   try {
     const items = Object.fromEntries(state.items);
     const photoIds = new Set(Object.values(state.content.photos).map((p) => p.id).filter(Boolean));
+    for (const L of state.layers.values()) for (const r of L.el.values()) if (r.photo) photoIds.add(r.photo);
     const fetches = [...state.design.files.map((p) => [`design/${p}`, `design/${state.design.id}/${p}`]), ...[...photoIds].map((id) => [`photos/${id}.jpg`, `photos/${id}.jpg`])];
     const entries = [
       { name: 'README.txt', blob: new Blob(['Yearbook backup. Restore it in the Yearbook tool with “Restore from a backup”.\n']) },
@@ -863,6 +1477,7 @@ function setZoom(z, keepPage = true) {
   $('#zoomLabel').textContent = Math.round(z * 100) + '%';
   hidePhotobar(true);
   if (keepPage && state.model) goTo(page, false);
+  requestAnimationFrame(placeElbar);
 }
 
 function zoomStep(dir) {
@@ -886,7 +1501,7 @@ function toast(msg, error) {
 }
 
 function openExport() {
-  const empty = [...state.results.values()].reduce((s, r) => s + r.slots.filter((x) => x.kind === 'placeholder' && !x.replaced).length, 0);
+  const empty = [...state.results.values()].reduce((s, r) => s + emptySlots(r).length, 0);
   const over = [...state.overflow.entries()].filter(([, n]) => n).map(([n]) => n);
   const warn = [];
   if (empty) warn.push(`${empty} photo box${empty > 1 ? 'es are' : ' is'} still empty and will print as placeholders.`);
@@ -910,6 +1525,10 @@ function doAction(act) {
 }
 
 function wireUi() {
+  // leaving the tab (closing it, switching apps on iPad): finish any edit so it is saved
+  const finishEdits = () => state.hosts.forEach((h) => h.shadowRoot?.activeElement?.blur());
+  addEventListener('pagehide', finishEdits);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) finishEdits(); });
   $('#signinForm').addEventListener('submit', signIn);
   document.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => doAction(b.dataset.act)));
   $('#menuBtn').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
@@ -933,17 +1552,66 @@ function wireUi() {
   $('#exportGo').onclick = () => {
     $('#exportDialog').close();
     hidePhotobar(true);
+    select(null);
+    setMode('edit');
     state.hosts.forEach((h) => h.classList.remove('editing'));
     setTimeout(() => { window.print(); state.hosts.forEach((h) => h.classList.add('editing')); }, 60);
   };
   $('#orphanKeep').onclick = () => $('#orphanDialog').close();
   $('#orphanDiscard').onclick = discardOrphans;
-  $('#photobar').addEventListener('mouseenter', () => clearTimeout(bar.hideT));
-  $('#photobar').addEventListener('mouseleave', scheduleHide);
-  addEventListener('resize', placePhotobar);
+  $('#photobar').addEventListener('pointerenter', () => clearTimeout(bar.hideT));
+  $('#photobar').addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') scheduleHide(); });
+  addEventListener('resize', () => { placePhotobar(); placeElbar(); });
+  $('#undoBtn').onclick = undo;
+  $('#redoBtn').onclick = redo;
+  $('#addBtn').onclick = (e) => { e.stopPropagation(); toggleAddMenu(); };
+  $('#addMenu').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-add]');
+    if (!b) return;
+    toggleAddMenu(false);
+    const kind = b.dataset.add;
+    if (kind === 'image') pickFile(addPhotoElement);
+    else if (kind === 'note') { if (state.hosts.has(state.current)) addNote(state.current, visibleCenter(state.current)); }
+    else addElement(kind);
+  });
+  document.addEventListener('click', (e) => { if (!e.target.closest('#addMenu, #addBtn')) toggleAddMenu(false); });
+  $('#notesModeBtn').onclick = () => setMode(state.mode.mode === 'notes' ? 'edit' : 'notes');
+  $('#notesPanelBtn').onclick = () => toggleNotesPanel();
+  $('#notesClose').onclick = () => toggleNotesPanel(false);
+  $('#showNotesToggle').checked = state.showNotes;
+  $('#showNotesToggle').onchange = () => setShowNotes($('#showNotesToggle').checked);
+  // clicking the grey around the pages clears the selection
+  $('#canvas').addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('.page-host') && !e.target.closest('.dock')) select(null);
+    if (!bar.adjusting && !$('#photobar').hidden && !e.composedPath().some((n) => n === bar.slot?.el)) hidePhotobar();
+  });
   addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') { if (bar.adjusting) stopAdjust(); $('#menu').hidden = true; document.body.classList.remove('nav-open'); }
-    const typing = e.composedPath().some((n) => n.isContentEditable || n.tagName === 'INPUT');
+    const typing = e.composedPath().some((n) => n.isContentEditable || n.tagName === 'INPUT' || n.tagName === 'TEXTAREA' || n.tagName === 'SELECT');
+    const mod = e.metaKey || e.ctrlKey;
+    if (e.key === 'Escape') {
+      if (bar.adjusting) stopAdjust();
+      $('#menu').hidden = true;
+      toggleAddMenu(false);
+      document.body.classList.remove('nav-open');
+      if (!typing) { if (state.selection) select(null); else if (state.mode.mode === 'notes') setMode('edit'); }
+    }
+    if (!state.model || $('#app').hidden || document.querySelector('dialog[open]')) return;
+    if (mod && !typing && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+    if (mod && !typing && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); return; }
+    const s = state.selection;
+    if (s && !typing && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); deleteSelection(); return; }
+    if (s?.kind === 'el' && !typing) {
+      if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSelection(); return; }
+      const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+      if (d && !e.altKey) {
+        e.preventDefault();
+        const rec = elRec(s);
+        const k = e.shiftKey ? 10 : 1;
+        if (rec) updateEl({ x: rec.x + d[0] * k, y: rec.y + d[1] * k });
+        return;
+      }
+      if (e.key === 'Enter' && elRec(s)?.type === 'text') { e.preventDefault(); editText(state.hosts.get(s.page), s.id); return; }
+    }
     if (!typing && state.model && (e.key === 'ArrowDown' || e.key === 'PageDown') && e.altKey) { e.preventDefault(); step(1); }
     if (!typing && state.model && (e.key === 'ArrowUp' || e.key === 'PageUp') && e.altKey) { e.preventDefault(); step(-1); }
   });

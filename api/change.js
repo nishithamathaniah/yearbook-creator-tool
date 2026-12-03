@@ -1,6 +1,6 @@
 import { guarded, json, fail, change, route } from './_lib.js';
 
-const KEY = /^(design|photo:[^\n]{1,200}|text:p\d{2,3}:[^\n]{1,2000})$/;
+const KEY = /^(design|photo:[^\n]{1,200}|text:p\d{2,3}:[^\n]{1,2000}|(el|ink|note|hide):p\d{2,3}:[\w.-]{1,60})$/;
 
 // Save changes: [{key, value}] where value null removes the item.
 const POST = guarded(async (request, name) => {

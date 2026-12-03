@@ -49,6 +49,9 @@
     </div>
     <div class="tb-center" id="checklist"></div>
     <div class="tb-right">
+      <button class="btn btn-soft notes-btn" id="notesPanelBtn" title="Notes to follow up">
+        <svg viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5zM13 20v-6h6M8.5 9h7M8.5 12.5h4"/></svg><span>Notes</span><b class="count" id="notesCount" hidden></b>
+      </button>
       <div class="people" id="people"></div>
       <div class="save-state" id="saveState"><i></i><span>Saved</span></div>
       <button class="btn btn-primary" id="exportBtn">
@@ -92,6 +95,12 @@
   </div>
 
   <div class="dock" id="dock" hidden>
+    <button class="icon-btn" id="undoBtn" title="Undo (⌘Z)" aria-label="Undo" disabled><svg viewBox="0 0 24 24"><path d="M9 14L4 9l5-5M4 9h10a6 6 0 010 12h-3"/></svg></button>
+    <button class="icon-btn" id="redoBtn" title="Redo (⇧⌘Z)" aria-label="Redo" disabled><svg viewBox="0 0 24 24"><path d="M15 14l5-5-5-5M20 9H10a6 6 0 000 12h3"/></svg></button>
+    <span class="dock-sep"></span>
+    <button class="dock-btn" id="addBtn" title="Add text, shapes or photos"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg><span>Add</span></button>
+    <button class="dock-btn" id="notesModeBtn" title="Write notes on the page with Apple Pencil"><svg viewBox="0 0 24 24"><path d="M4 20l4.5-1 10-10a2.1 2.1 0 00-3-3l-10 10L4 20zM14 7l3 3"/></svg><span>Notes</span></button>
+    <span class="dock-sep"></span>
     <button class="icon-btn" id="prevBtn" title="Previous page" aria-label="Previous page"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
     <span class="dock-page" id="dockPage">1 / 1</span>
     <button class="icon-btn" id="nextBtn" title="Next page" aria-label="Next page"><svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button>
@@ -103,6 +112,34 @@
 </div>
 
 <div class="photobar" id="photobar" hidden></div>
+<div class="photobar elbar" id="elbar" hidden></div>
+<div class="inkbar" id="inkbar" hidden></div>
+
+<div class="popover add-menu" id="addMenu" hidden>
+  <div class="am-group">Text</div>
+  <button data-add="heading"><span class="am-ico serif">Aa</span>Heading</button>
+  <button data-add="body"><span class="am-ico">Aa</span>Body text</button>
+  <button data-add="hand"><span class="am-ico hand">Aa</span>Handwritten</button>
+  <div class="am-group">Shapes &amp; photos</div>
+  <div class="am-grid">
+    <button data-add="rect" title="Rectangle"><i class="shape rect"></i></button>
+    <button data-add="rounded" title="Rounded rectangle"><i class="shape rounded"></i></button>
+    <button data-add="circle" title="Circle"><i class="shape circle"></i></button>
+    <button data-add="line" title="Line"><i class="shape line"></i></button>
+  </div>
+  <button data-add="image"><span class="am-ico"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4zM4 15l4-4 4 4M14 13l2-2 4 4"/><circle cx="15.5" cy="8.5" r="1.3"/></svg></span>Photo…</button>
+  <button data-add="note"><span class="am-ico note"><svg viewBox="0 0 24 24"><path d="M5 4h14v10l-6 6H5zM13 20v-6h6"/></svg></span>Sticky note</button>
+</div>
+
+<aside class="notes-panel" id="notesPanel" hidden>
+  <div class="np-head">
+    <h2>Notes</h2>
+    <button class="icon-btn" id="notesClose" aria-label="Close" title="Close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <label class="np-toggle"><input type="checkbox" id="showNotesToggle" checked><span>Show notes on the pages</span></label>
+  <p class="np-help">Notes never print. With <b>Notes</b> on, Apple Pencil writes on the page and your finger still scrolls.</p>
+  <div class="np-body" id="notesList"></div>
+</aside>
 <div class="toast" id="toast" hidden></div>
 
 <dialog id="exportDialog" class="sheet">

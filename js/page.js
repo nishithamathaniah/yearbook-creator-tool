@@ -19,13 +19,18 @@ const EDITOR_CSS = `
 :host(.editing) [data-yb-slot][data-yb-empty] { background-color:#F4EFE6 !important; }
 :host(.editing) [data-yb-slot][data-yb-empty]:hover { outline-color: rgba(201,162,39,.8); }
 :host(.editing) [data-yb-slot].yb-drop { outline-color:#3B8F5E !important; }
-:host(.editing) [data-yb-slot].yb-adjust { cursor:grab; outline-color:#3C6FC2 !important; }
+:host(.editing) [data-yb-slot].yb-adjust { cursor:grab; outline-color:#3C6FC2 !important; touch-action:none; -webkit-user-select:none; user-select:none; }
+:host(.editing) .yb-adjust img, :host(.editing) img.yb-adjust { touch-action:none; }
+:host(.editing) img[data-yb-empty] { outline:1.5px dashed rgba(150,130,100,.55); outline-offset:-1.5px; }
+[data-yb-hidden] { visibility:hidden !important; }
+:host(.editing) [data-yb-sel] { outline:calc(2px / var(--zoom, 1)) dashed #3C6FC2 !important; outline-offset:2px; }
 :host(.editing) [data-yb-slot].yb-busy { filter: grayscale(.4) opacity(.6); }
 :host(.editing) [data-yb-remote] { outline:2px solid var(--yb-remote) !important; outline-offset:2px; }
 :host(.editing) .yb-overflow { background:rgba(255,190,90,.30) !important; box-shadow: 0 0 0 2px rgba(230,140,40,.55); }
-@media print { [data-yb-text], [data-yb-slot], [data-yb-remote] { outline:none !important; filter:none !important; box-shadow:none !important; } .yb-overflow { background:none !important; box-shadow:none !important; } [data-yb-empty] { background-color:#EFE8D6 !important; } }
+@media print { [data-yb-sel], [data-yb-text], [data-yb-slot], [data-yb-remote] { outline:none !important; filter:none !important; box-shadow:none !important; } .yb-overflow { background:none !important; box-shadow:none !important; } [data-yb-empty] { background-color:#EFE8D6 !important; } }
 `;
 
+const BLANK = 'data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==';
 const norm = (s) => s.replace(/\s+/g, ' ').trim();
 const slug = (s) => norm(s).toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'photo';
 
@@ -202,7 +207,10 @@ export function renderPage(host, page, ctx) {
     return { key, el, original };
   });
 
-  shadow.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('a')) e.preventDefault(); });
+  if (!shadow._ybLinks) {
+    shadow._ybLinks = true;
+    shadow.addEventListener('click', (e) => { if (e.target.closest && e.target.closest('a')) e.preventDefault(); });
+  }
 
   for (const s of slots) ctx.bindSlot(s);
   return { slots, texts, usedPhotoKeys, usedTextKeys, root };
@@ -213,12 +221,20 @@ function applySlot(info, rec, ctx) {
   const o = info.orig;
   if (info.kind === 'photo') {
     const img = info.img;
+    const shownH = img.offsetHeight;
+    delete img.dataset.ybEmpty;
     img.src = o.src;
     img.style.height = o.height;
     if (img.parentElement) img.parentElement.style.flexGrow = o.grow;
     img.style.objectPosition = o.pos;
     if (rec?.id) { img.src = ctx.photoUrl(rec.id); fitPhoto(img, rec.aspect, o.fit); }
     if (rec?.pos) img.style.objectPosition = `${rec.pos.x}% ${rec.pos.y}%`;
+    if (rec?.removed) {
+      // photo taken out: keep the frame as an empty box, ready for a new photo
+      if (!o.height && shownH) img.style.height = shownH + 'px';
+      img.src = BLANK;
+      img.dataset.ybEmpty = '';
+    }
   } else {
     const el = info.el;
     if (rec?.id && info.replaced) {
@@ -250,6 +266,7 @@ function applySlot(info, rec, ctx) {
     }
   }
   info.replaced = !!rec?.id;
+  info.removed = !!rec?.removed;
   info.changed = !!rec;
 }
 
@@ -273,6 +290,7 @@ export function findOverflow(result) {
   for (const t of texts) {
     const el = t.el;
     el.classList.remove('yb-overflow');
+    if (el.closest('[data-yb-hidden]')) continue;
     const er = el.getBoundingClientRect();
     if (er.width === 0 && er.height === 0) continue;
     const self = getComputedStyle(el);

@@ -10,15 +10,19 @@ An online tool for filling a designed yearbook layout with photos and text, toge
 
 1. **Sign in** with your name and the shared passcode.
 2. **Upload the layout** (first time): the .zip with `layout.json`, `pages/` and `photos/`.
-3. **Photos:** hover a photo and choose *Replace*, or drop a photo file onto it. Empty boxes show *Add photo*. *Reposition* lets you drag a cropped photo to choose what shows.
-4. **Text:** click any text on a page and type.
-5. **Checklist** (top centre): how many photos are still to add and where text doesn't fit. Click it to jump to the next page that needs attention.
-6. **Export PDF:** use *Save as PDF*, A4, margins *None*, *Background graphics* on.
-7. **⋯ menu:** upload a new layout, download a backup (layout + photos + edits in one .zip), restore from a backup, sign out.
+3. **Photos:** hover (or tap) a photo for its toolbar: *Replace*, *Reposition* (drag to choose what shows), *Remove* (leaves an empty box for a new photo), *Original* (puts the layout's photo back), *Delete box* (removes the whole frame). You can also drop a photo file onto a box.
+4. **Text:** click any text on a page and type. While a text box is selected, *Remove text box* takes it off the page.
+5. **Add things (like Canva):** *Add* in the bottom bar puts a heading, text, handwritten text, a shape, a line, a photo or a sticky note on the current page. Drag to move, use the corner handles to resize, the top handle to rotate (it snaps to the page centre and to 45°). The toolbar above it changes font, size, bold, italic, alignment, colour and rounded corners, and brings it forward or back, duplicates or deletes it. Double-click (or tap again) to edit text.
+6. **Remove parts of the design:** click any decoration or frame on a page and choose *Remove*. Removed parts can be put back with *Restore* above the page.
+7. **Undo / Redo:** the arrows in the bottom bar, or ⌘Z / ⇧⌘Z (Ctrl on Windows). Keyboard: Delete removes the selection, arrows nudge (Shift = 10 px), ⌘D duplicates, Esc deselects.
+8. **Notes (Apple Pencil):** tap *Notes* in the bottom bar. Apple Pencil writes on the page while your finger still scrolls (the hand button lets a finger draw too). Choose pen colours, highlighter or eraser, or *Sticky* and tap where a note should go. The *Notes* button at the top lists every note and page with pencil marks: tick notes off as done, jump to the page, or clear marks. Notes are shared with everyone but **never printed**.
+9. **Checklist** (top centre): how many photos are still to add and where text doesn't fit. Click it to jump to the next page that needs attention.
+10. **Export PDF:** use *Save as PDF*, A4, margins *None*, *Background graphics* on.
+11. **⋯ menu:** upload a new layout, download a backup (layout + photos + edits in one .zip), restore from a backup, sign out.
 
 ## How saving works with several people
 
-Each photo slot and each text box is saved separately. Two people working on different things never overwrite each other. If two people change the very same text box, the last save wins. While you're typing in a box, other people's changes to that box wait until you leave it.
+Each photo slot, text box, added element, pencil stroke, sticky note and removed design part is saved separately. Two people working on different things never overwrite each other. If two people change the very same text box, the last save wins. While you're typing in a box, other people's changes to that box wait until you leave it.
 
 ## Hosting (Vercel)
 
@@ -69,10 +73,13 @@ When a new layout is uploaded, edits are matched by slot id, by original text, a
 | `js/app.js` | UI: sign-in, navigation, photo toolbar, checklist, people, upload/backup/restore, print |
 | `js/sync.js` | saving queue and live sync with the server |
 | `js/page.js` | renders a page into a shadow root, finds photo slots, empty boxes and text, applies changes |
+| `js/layers.js` | what sits on top of a page: added elements (move, resize, rotate), pencil notes, sticky notes, removed design parts |
 | `js/design.js` | reads a layout export |
 | `js/zip.js` | zip reader/writer |
 | `api/_lib.js` | sign-in cookies, Redis (atomic Lua scripts), Blob storage, local fallback |
 | `api/*.js` | `login`, `logout`, `me`, `sync`, `change`, `upload`, `file` |
+
+Saved items: `design`, `photo:<slot>`, `text:pNN:<n>|<original text>`, `el:pNN:<id>` (added element), `ink:pNN:<id>` (pencil stroke), `note:pNN:<id>` (sticky note), `hide:pNN:<path>` (removed design part, by its position in the page's HTML). If a new layout changes a page's structure, a removed part may point at a different element; use *Restore* on that page.
 
 ## Privacy
 
